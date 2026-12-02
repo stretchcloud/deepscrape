@@ -128,6 +128,13 @@ A note on model size: `/api/extract-auto` asks the model to work out a site's CS
 well within reach of a 7B model, and it runs once per site rather than once per page. Full-page
 LLM extraction (`/api/extract`) is a harder ask and benefits from a larger model.
 
+#### Using Monid (optional)
+
+Set `MONID_API_KEY` in `.env` to use Strale Google Search through Monid for
+automatic `/api/search` requests and requests with `provider: "serper"`.
+Monid needs only its own API key and returns up to 20 results per request.
+See the [Monid docs](https://docs.monid.ai).
+
 ### 3. Start Server
 
 ```bash
