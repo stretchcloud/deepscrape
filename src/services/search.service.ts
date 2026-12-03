@@ -337,6 +337,7 @@ async function fetchDuckDuckGo(query: string, limit: number, opts: SearchOptions
  */
 /** Pick the most reliable configured provider when the caller didn't specify one. */
 function autoProvider(): 'serper' | 'searxng' | 'duckduckgo' {
+  if (process.env.MONID_API_KEY?.trim()) return 'serper';
   if (process.env.SERPER_API_KEY && process.env.SERPER_API_KEY.trim()) return 'serper';
   if (process.env.SEARXNG_URL && process.env.SEARXNG_URL.trim()) return 'searxng';
   return 'duckduckgo';
@@ -347,6 +348,9 @@ function autoProvider(): 'serper' | 'searxng' | 'duckduckgo' {
  * SERPER_API_KEY. POST https://google.serper.dev/search with {q, num}.
  */
 async function fetchSerper(query: string, limit: number, opts: SearchOptions): Promise<ProviderResult> {
+  const monidKey = process.env.MONID_API_KEY?.trim();
+  if (monidKey) return fetchMonidSearch(query, limit, opts, monidKey);
+
   const apiKey = process.env.SERPER_API_KEY;
   if (!apiKey || !apiKey.trim()) {
     throw new Error('searchWeb: provider \'serper\' selected but SERPER_API_KEY is not set.');
@@ -377,9 +381,81 @@ async function fetchSerper(query: string, limit: number, opts: SearchOptions): P
     }
     return { results };
   } catch (error) {
-    logger.warn('Serper search request failed', { query, error: (error as Error).message });
-    return { results: [], reason: `Serper request failed: ${(error as Error).message}` };
+    return serperRequestFailure(query, (error as Error).message);
   }
+}
+
+function serperRequestFailure(query: string, message: string): ProviderResult {
+  logger.warn('Serper search request failed', { query, error: message });
+  return { results: [], reason: `Serper request failed: ${message}` };
+}
+
+const MONID_API = 'https://api.monid.ai';
+const MONID_MAX_RESULTS = 20;
+const MONID_MAX_POLLS = 60;
+
+interface MonidSearchRun {
+  runId?: string;
+  status?: string;
+  output?: { results?: unknown } | unknown[];
+  providerResponse?: { httpStatus: number };
+}
+
+async function fetchMonidSearch(
+  query: string, limit: number, opts: SearchOptions, apiKey: string,
+): Promise<ProviderResult> {
+  const config = {
+    timeout: REQUEST_TIMEOUT_MS,
+    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+  };
+  const queryParams = {
+    query,
+    num_results: Math.min(limit, MONID_MAX_RESULTS),
+    ...(opts.lang ? { country: opts.lang } : {}),
+  };
+  try {
+    const response = await axios.post<MonidSearchRun>(`${MONID_API}/v1/run`, {
+      provider: 'api.strale.io',
+      endpoint: '/x402/google-search',
+      input: { queryParams },
+    }, config);
+    let run = response.data;
+    if (response.status === 202) {
+      if (!run.runId) throw new Error('Missing run ID');
+      const pollUrl = `${MONID_API}/v1/runs/${encodeURIComponent(run.runId)}`;
+      for (let i = 0; i < MONID_MAX_POLLS; i++) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        run = (await axios.get<MonidSearchRun>(pollUrl, config)).data;
+        if (['COMPLETED', 'FAILED', 'TIMED_OUT', 'STOPPED', 'BLOCKED'].includes(run.status ?? '')) break;
+      }
+      if (run.status !== 'COMPLETED') throw new Error(`Run did not complete (${run.status ?? 'unknown status'})`);
+    }
+    const vendorStatus = run.providerResponse?.httpStatus;
+    if (vendorStatus !== undefined && vendorStatus >= 400) {
+      return serperRequestFailure(query, `Request failed with status code ${vendorStatus}`);
+    }
+    return { results: mapMonidResults(run.output) };
+  } catch (error) {
+    const message = (error as Error).message;
+    logger.warn('Monid search request failed', { query, error: message });
+    return { results: [], reason: `Monid request failed: ${message}` };
+  }
+}
+
+function mapMonidResults(output: MonidSearchRun['output']): SearchResult[] {
+  const items = Array.isArray(output) ? output : output?.results;
+  if (!Array.isArray(items)) return [];
+  const results: SearchResult[] = [];
+  for (const item of items) {
+    if (typeof item?.link !== 'string') continue;
+    results.push({
+      title: typeof item.title === 'string' ? item.title.trim() : '',
+      url: item.link,
+      snippet: typeof item.snippet === 'string' ? item.snippet.trim() : '',
+      position: results.length + 1,
+    });
+  }
+  return results;
 }
 
 async function fetchSearxng(query: string, limit: number, opts: SearchOptions): Promise<ProviderResult> {

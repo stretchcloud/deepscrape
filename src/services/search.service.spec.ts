@@ -1,3 +1,4 @@
+import axios from 'axios';
 import {
   parseDuckDuckGoHtml,
   searchWeb,
@@ -205,5 +206,81 @@ describe('runSearch diagnostics (why a search came back empty)', () => {
   it('gives provider-appropriate empty hints for searxng and serper', () => {
     expect(emptyResultHint('searxng')).toMatch(/SearXNG/);
     expect(emptyResultHint('serper')).toMatch(/Serper/);
+  });
+});
+
+describe('Monid search', () => {
+  const originalEnv = process.env;
+  const output = {
+    results: [{ title: ' Example ', link: 'https://example.com', snippet: ' A snippet ', position: 3 }],
+  };
+  const results = [{ title: 'Example', url: 'https://example.com', snippet: 'A snippet', position: 1 }];
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  it('routes explicit Serper searches through Monid and maps the results', async () => {
+    process.env.MONID_API_KEY = 'fake-monid';
+    process.env.SERPER_API_KEY = 'fake-serper';
+    const post = jest.spyOn(axios, 'post').mockResolvedValue({ status: 200, data: { output } });
+
+    expect(await searchWeb(' example ', { provider: 'serper', limit: 30, lang: 'GB' })).toEqual(results);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith('https://api.monid.ai/v1/run', {
+      provider: 'api.strale.io',
+      endpoint: '/x402/google-search',
+      input: { queryParams: { query: 'example', num_results: 20, country: 'GB' } },
+    }, {
+      timeout: 10_000,
+      headers: { Authorization: 'Bearer fake-monid', 'Content-Type': 'application/json' },
+    });
+  });
+
+  it('automatically searches with only a Monid key', async () => {
+    process.env.MONID_API_KEY = 'fake-monid';
+    delete process.env.SERPER_API_KEY;
+    delete process.env.SEARXNG_URL;
+    jest.spyOn(axios, 'post').mockResolvedValue({ status: 200, data: { output } });
+
+    expect(await searchWeb('example')).toEqual(results);
+  });
+
+  it('handles a completed vendor error like a direct Serper HTTP error', async () => {
+    process.env.MONID_API_KEY = 'fake-monid';
+    const post = jest.spyOn(axios, 'post').mockResolvedValueOnce({
+      status: 200,
+      data: { status: 'COMPLETED', providerResponse: { httpStatus: 404, error: 'no match' } },
+    }).mockRejectedValueOnce(new Error('Request failed with status code 404'));
+
+    const monid = await runSearch('example', { provider: 'serper' });
+    delete process.env.MONID_API_KEY;
+    process.env.SERPER_API_KEY = 'fake-serper';
+    expect(monid).toEqual(await runSearch('example', { provider: 'serper' }));
+    expect(monid.results).toEqual([]);
+    expect(post).toHaveBeenLastCalledWith('https://google.serper.dev/search', { q: 'example', num: 10 },
+      expect.objectContaining({ headers: { 'X-API-KEY': 'fake-serper', 'Content-Type': 'application/json' } }));
+  });
+
+  it('polls the original run ID until accepted searches complete', async () => {
+    process.env.MONID_API_KEY = 'fake-monid';
+    jest.useFakeTimers();
+    jest.spyOn(axios, 'post').mockResolvedValue({ status: 202, data: { runId: 'run-1' } });
+    const get = jest.spyOn(axios, 'get')
+      .mockResolvedValueOnce({ data: { status: 'RUNNING' } })
+      .mockResolvedValueOnce({ data: { status: 'COMPLETED', output } });
+
+    const search = searchWeb('example');
+    await jest.advanceTimersByTimeAsync(4000);
+    expect(await search).toEqual(results);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenLastCalledWith('https://api.monid.ai/v1/runs/run-1',
+      expect.objectContaining({ timeout: 10_000 }));
   });
 });
