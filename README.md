@@ -22,7 +22,7 @@ Transform any website into structured data using Playwright automation and GPT-4
 - **📃 llms.txt Generator** - `/api/llmstxt` builds an `llms.txt` (and `llms-full.txt`) index for any site
 - **🔌 Site → MCP Endpoint** - `/api/sites` turns any site into a saved, self-healing extraction endpoint; each becomes its own `site_<name>` MCP tool for agents
 - **🔎 Error Introspection** - `/api/crawl/active`, `/crawl/:id/errors`, `/batch/scrape/:id/errors`, and `/api/usage`
-- **🔍 Web Search** - `/api/search` (Serper / SearXNG / DuckDuckGo) with optional scrape-of-results
+- **🔍 Web Search** - `/api/search` (Serper / SearXNG / DuckDuckGo / Parallel) with optional scrape-of-results
 - **🕷️ Web Crawling** - True multi-level crawl with best-first URL scoring, robots.txt, live status, cancel
 - **📡 Live Streaming** - Server-Sent Events stream crawl pages as they complete; ZIP/JSON downloads over HTTP
 - **🗺️ URL Discovery** - `/map` endpoint discovering thousands of URLs in seconds, **including subdomains**
@@ -206,7 +206,7 @@ curl -s -X POST "$BASE/api/extract-schema" -H "X-API-Key: $API_KEY" -H "Content-
 
 ### 3. Web search — `POST /api/search`
 
-Search the web and optionally scrape each result. Providers: **serper** (keyed, reliable), **searxng** (self-hosted), **duckduckgo** (keyless, best-effort). The provider is auto-selected: `SERPER_API_KEY` → `SEARXNG_URL` → DuckDuckGo.
+Search the web and optionally scrape each result. If you omit `provider`, DeepScrape uses Serper when `SERPER_API_KEY` is set, then SearXNG when `SEARXNG_URL` is set, otherwise DuckDuckGo.
 
 ```bash
 curl -s -X POST "$BASE/api/search" -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
@@ -222,11 +222,20 @@ curl -s -X POST "$BASE/api/search" -H "X-API-Key: $API_KEY" -H "Content-Type: ap
 |---|---|---|
 | `query` | — | Search query (required) |
 | `limit` | 10 | Max results (≤50) |
-| `provider` | auto | `serper` \| `searxng` \| `duckduckgo` |
+| `provider` | auto | `serper` \| `searxng` \| `duckduckgo` \| `parallel` |
 | `scrapeResults` | false | Scrape each result to markdown |
 | `scrapeOptions` | — | Options forwarded to the scraper when `scrapeResults` |
 
 > ⚠️ Keyless DuckDuckGo is **best-effort** — it anti-bot-challenges datacenter IPs. Set `SERPER_API_KEY` (free tier at serper.dev) or `SEARXNG_URL` for reliable results.
+
+If DuckDuckGo returns a challenge, you can try [Parallel](https://docs.parallel.ai/integrations/mcp/quickstart) without a Parallel API key.
+
+```bash
+curl -s -X POST "$BASE/api/search" -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"HTTP caching rules","provider":"parallel","limit":3}'
+```
+
+Only an explicit `parallel` request sends your query to `https://mcp.parallel.ai/mcp` for `web_search`. DeepScrape identifies itself with the `DeepScrape` User-Agent and keeps your DeepScrape API key local. Anonymous searches are rate limited. DeepScrape applies `limit` locally and ignores `lang` for this provider. If results are empty, check `note`.
 
 ### 4. Web crawling (multi-level, guided)
 

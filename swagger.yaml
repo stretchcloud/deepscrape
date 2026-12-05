@@ -1601,6 +1601,7 @@ paths:
                     - duckduckgo
                     - searxng
                     - serper
+                    - parallel
                 lang:
                   type: string
                   maxLength: 10
