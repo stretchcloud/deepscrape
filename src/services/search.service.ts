@@ -5,25 +5,26 @@ import { logger } from '../utils/logger';
 /**
  * Self-contained, pluggable web-search service.
  *
- * Two providers are supported, neither of which needs an SDK or extra dependency:
+ * Providers share the same result format and need no extra SDK.
  *
- *  - `duckduckgo` (default): scrapes DuckDuckGo's keyless HTML endpoint
+ *  - `duckduckgo`: scrapes DuckDuckGo's keyless HTML endpoint
  *    (`https://html.duckduckgo.com/html/`) and parses the returned markup with
  *    cheerio. DuckDuckGo wraps every organic result URL in a `/l/?uddg=<real-url>`
  *    redirect, which we decode back to the real destination.
  *  - `searxng`: queries a self-hosted SearXNG instance's JSON API. The instance
  *    base URL is read from the `SEARXNG_URL` environment variable.
+ *  - `serper`: uses the Google search API at serper.dev with `SERPER_API_KEY`.
+ *  - `parallel`: calls the anonymous Parallel MCP endpoint only when requested.
  *
  * The public surface is intentionally tiny — a single {@link searchWeb} entry point
  * plus the plain data shapes it returns. The HTML parsing is additionally exposed as
  * {@link parseDuckDuckGoHtml} so it can be unit-tested against fixtures without any
  * network access.
  *
- * Robustness is a first-class concern: providers never throw on empty or malformed
- * responses. They log a warning and return an empty array instead. The only case that
- * intentionally throws is selecting the `searxng` provider without configuring
- * `SEARXNG_URL`, which is a caller/config error rather than a runtime search failure.
+ * Provider failures return an empty array. Missing configuration for an explicitly
+ * requested Serper or SearXNG search throws a configuration error.
  */
+type SearchProvider = 'duckduckgo' | 'searxng' | 'serper' | 'parallel';
 
 /** A single organic search result. */
 export interface SearchResult {
@@ -42,7 +43,7 @@ export interface SearchOptions {
   /** Maximum number of results to return (default {@link DEFAULT_LIMIT}). */
   limit?: number;
   /** Which search backend to use. Default: auto (serper if SERPER_API_KEY, else searxng if SEARXNG_URL, else duckduckgo). */
-  provider?: 'duckduckgo' | 'searxng' | 'serper';
+  provider?: SearchProvider;
   /**
    * Preferred result language/region. Mapped to DuckDuckGo's `kl` region param
    * (e.g. `us-en`) and to SearXNG's `language` param (e.g. `en`).
@@ -76,7 +77,7 @@ const DESKTOP_USER_AGENT =
 /** Result of a search, including which provider ran and — when empty — why. */
 export interface SearchOutcome {
   results: SearchResult[];
-  provider: 'duckduckgo' | 'searxng' | 'serper';
+  provider: SearchProvider;
   /**
    * Set when `results` is empty for a reason the caller can act on — e.g. the
    * keyless DuckDuckGo endpoint was anti-bot-challenged, or a provider request
@@ -115,6 +116,9 @@ export async function runSearch(query: string, opts: SearchOptions = {}): Promis
 
   let raw: ProviderResult;
   switch (provider) {
+    case 'parallel':
+      raw = await fetchParallel(trimmedQuery);
+      break;
     case 'serper':
       raw = await fetchSerper(trimmedQuery, limit, opts);
       break;
@@ -147,12 +151,14 @@ export async function searchWeb(query: string, opts: SearchOptions = {}): Promis
  * DuckDuckGo path this is almost always an anti-bot challenge on server/datacenter
  * IPs rather than a genuine no-hit query.
  */
-export function emptyResultHint(provider: 'duckduckgo' | 'searxng' | 'serper'): string {
+export function emptyResultHint(provider: SearchProvider): string {
   switch (provider) {
     case 'duckduckgo':
       return 'No results from the keyless DuckDuckGo endpoint. It anti-bot-challenges ' +
         'datacenter / server IPs (HTTP 202), so it is unreliable from a hosted API. For ' +
         'dependable search set SERPER_API_KEY (free tier at serper.dev) or SEARXNG_URL.';
+    case 'parallel':
+      return 'No results from Parallel for this query.';
     case 'searxng':
       return 'No results from the configured SearXNG instance for this query.';
     case 'serper':
@@ -340,6 +346,62 @@ function autoProvider(): 'serper' | 'searxng' | 'duckduckgo' {
   if (process.env.SERPER_API_KEY && process.env.SERPER_API_KEY.trim()) return 'serper';
   if (process.env.SEARXNG_URL && process.env.SEARXNG_URL.trim()) return 'searxng';
   return 'duckduckgo';
+}
+
+// Parallel's stateless MCP endpoint can return JSON or a finite event stream.
+// Skip keepalives and notifications and read the response to our single call.
+function parallelReply(data: unknown) {
+  if (typeof data !== 'string') return data;
+  for (const event of data.split(/\r?\n\r?\n/)) {
+    const payload = event.split(/\r?\n/)
+      .filter(line => line.startsWith('data:'))
+      .map(line => line.slice(5))
+      .join('\n');
+    if (!payload) continue;
+    const message = JSON.parse(payload);
+    if (message?.id === 1) return message;
+  }
+}
+
+async function fetchParallel(query: string): Promise<ProviderResult> {
+  const failed = 'Parallel search failed. Retry later or choose another provider.';
+  try {
+    const response = await axios.post('https://mcp.parallel.ai/mcp', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'web_search',
+        arguments: { objective: `Find relevant web pages for ${query}`, search_queries: [query] },
+      },
+    }, {
+      timeout: REQUEST_TIMEOUT_MS,
+      maxRedirects: 0,
+      headers: { Accept: 'application/json, text/event-stream', 'User-Agent': 'DeepScrape' },
+    });
+
+    const reply = parallelReply(response.data);
+    const hits = reply?.result?.structuredContent?.results;
+    if (reply?.id !== 1 || reply.error || reply.result?.isError || !Array.isArray(hits)) {
+      return { results: [], reason: failed };
+    }
+
+    const results: SearchResult[] = [];
+    for (const hit of hits) {
+      if (typeof hit?.url !== 'string' || !/^https?:\/\//i.test(hit.url) || !URL.canParse(hit.url)) continue;
+      const excerpt = Array.isArray(hit.excerpts) ? hit.excerpts[0] : undefined;
+      results.push({
+        url: hit.url,
+        title: typeof hit.title === 'string' ? hit.title.trim() : '',
+        snippet: typeof excerpt === 'string' ? excerpt.trim() : '',
+        position: results.length + 1,
+      });
+    }
+    return hits.length > 0 && results.length === 0 ? { results, reason: failed } : { results };
+  } catch (error) {
+    const limited = axios.isAxiosError(error) && error.response?.status === 429;
+    return { results: [], reason: limited ? 'Parallel rate limit reached. Retry later.' : failed };
+  }
 }
 
 /**
