@@ -222,11 +222,18 @@ curl -s -X POST "$BASE/api/search" -H "X-API-Key: $API_KEY" -H "Content-Type: ap
 |---|---|---|
 | `query` | — | Search query (required) |
 | `limit` | 10 | Max results (≤50) |
-| `provider` | auto | `serper` \| `searxng` \| `duckduckgo` |
+| `provider` | auto | `serper` \| `searxng` \| `duckduckgo` \| `keenable` |
 | `scrapeResults` | false | Scrape each result to markdown |
 | `scrapeOptions` | — | Options forwarded to the scraper when `scrapeResults` |
 
 > ⚠️ Keyless DuckDuckGo is **best-effort** — it anti-bot-challenges datacenter IPs. Set `SERPER_API_KEY` (free tier at serper.dev) or `SEARXNG_URL` for reliable results.
+
+`keenable` is opt-in and never auto-selected. It calls [Keenable](https://docs.keenable.ai/api-reference/search) search and works without a key; set `KEENABLE_API_KEY` to use the keyed endpoint under your own account. Only an explicit `keenable` request sends the query to `api.keenable.ai`; your DeepScrape API key is not forwarded. `lang` is ignored for this provider.
+
+```bash
+curl -s -X POST "$BASE/api/search" -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"HTTP caching rules","provider":"keenable","limit":3}'
+```
 
 ### 4. Web crawling (multi-level, guided)
 
@@ -413,6 +420,7 @@ See [`sdk/README.md`](sdk/README.md) for the full API.
 | `RATE_LIMIT_GLOBAL` / `_EXPENSIVE` / `_CRAWL` | 120 / 20 / 10 | Per-window request limits |
 | `DAILY_QUOTA` / `DAILY_QUOTA_OVERRIDES` | 0 (off) | Per-key daily quota |
 | `SERPER_API_KEY` / `SEARXNG_URL` | — | Reliable `/api/search` providers |
+| `KEENABLE_API_KEY` | — | Optional key for `provider: "keenable"` (works without it) |
 | `ROLE` | all | `web` \| `worker` \| `all` |
 | `MAX_RESPONSE_BYTES` | 10485760 | Max fetched page size |
 | `LOG_TO_FILE` / `LOG_MAX_SIZE` / `LOG_MAX_FILES` | true / 20m / 14d | Log rotation |

@@ -5,7 +5,7 @@ import { logger } from '../utils/logger';
 /**
  * Self-contained, pluggable web-search service.
  *
- * Two providers are supported, neither of which needs an SDK or extra dependency:
+ * The providers below need no SDK or extra dependency:
  *
  *  - `duckduckgo` (default): scrapes DuckDuckGo's keyless HTML endpoint
  *    (`https://html.duckduckgo.com/html/`) and parses the returned markup with
@@ -13,6 +13,9 @@ import { logger } from '../utils/logger';
  *    redirect, which we decode back to the real destination.
  *  - `searxng`: queries a self-hosted SearXNG instance's JSON API. The instance
  *    base URL is read from the `SEARXNG_URL` environment variable.
+ *  - `serper`: uses the Google search API at serper.dev with `SERPER_API_KEY`.
+ *  - `keenable`: calls Keenable's search API only when requested. Works without a
+ *    key; set `KEENABLE_API_KEY` to send requests under your own Keenable account.
  *
  * The public surface is intentionally tiny — a single {@link searchWeb} entry point
  * plus the plain data shapes it returns. The HTML parsing is additionally exposed as
@@ -24,6 +27,9 @@ import { logger } from '../utils/logger';
  * intentionally throws is selecting the `searxng` provider without configuring
  * `SEARXNG_URL`, which is a caller/config error rather than a runtime search failure.
  */
+
+/** Supported search backends. */
+export type SearchProvider = 'duckduckgo' | 'searxng' | 'serper' | 'keenable';
 
 /** A single organic search result. */
 export interface SearchResult {
@@ -42,7 +48,7 @@ export interface SearchOptions {
   /** Maximum number of results to return (default {@link DEFAULT_LIMIT}). */
   limit?: number;
   /** Which search backend to use. Default: auto (serper if SERPER_API_KEY, else searxng if SEARXNG_URL, else duckduckgo). */
-  provider?: 'duckduckgo' | 'searxng' | 'serper';
+  provider?: SearchProvider;
   /**
    * Preferred result language/region. Mapped to DuckDuckGo's `kl` region param
    * (e.g. `us-en`) and to SearXNG's `language` param (e.g. `en`).
@@ -76,7 +82,7 @@ const DESKTOP_USER_AGENT =
 /** Result of a search, including which provider ran and — when empty — why. */
 export interface SearchOutcome {
   results: SearchResult[];
-  provider: 'duckduckgo' | 'searxng' | 'serper';
+  provider: SearchProvider;
   /**
    * Set when `results` is empty for a reason the caller can act on — e.g. the
    * keyless DuckDuckGo endpoint was anti-bot-challenged, or a provider request
@@ -118,6 +124,9 @@ export async function runSearch(query: string, opts: SearchOptions = {}): Promis
     case 'serper':
       raw = await fetchSerper(trimmedQuery, limit, opts);
       break;
+    case 'keenable':
+      raw = await fetchKeenable(trimmedQuery, limit);
+      break;
     case 'searxng':
       // NOTE: a missing SEARXNG_URL throws (config error); request failures do not.
       raw = await fetchSearxng(trimmedQuery, limit, opts);
@@ -147,7 +156,7 @@ export async function searchWeb(query: string, opts: SearchOptions = {}): Promis
  * DuckDuckGo path this is almost always an anti-bot challenge on server/datacenter
  * IPs rather than a genuine no-hit query.
  */
-export function emptyResultHint(provider: 'duckduckgo' | 'searxng' | 'serper'): string {
+export function emptyResultHint(provider: SearchProvider): string {
   switch (provider) {
     case 'duckduckgo':
       return 'No results from the keyless DuckDuckGo endpoint. It anti-bot-challenges ' +
@@ -158,6 +167,8 @@ export function emptyResultHint(provider: 'duckduckgo' | 'searxng' | 'serper'): 
     case 'serper':
     default:
       return 'No results from Serper for this query.';
+    case 'keenable':
+      return 'No results from Keenable for this query.';
   }
 }
 
@@ -379,6 +390,62 @@ async function fetchSerper(query: string, limit: number, opts: SearchOptions): P
   } catch (error) {
     logger.warn('Serper search request failed', { query, error: (error as Error).message });
     return { results: [], reason: `Serper request failed: ${(error as Error).message}` };
+  }
+}
+
+/** Keenable search API. Keyless by default; `KEENABLE_API_KEY` switches to the keyed endpoint. */
+const KEENABLE_API_BASE = 'https://api.keenable.ai';
+
+/**
+ * Keenable — web search on Keenable's own index. Without `KEENABLE_API_KEY` it calls
+ * the keyless `POST /v1/search/public` endpoint, which requires an `X-Keenable-Title`
+ * header naming the app. With a key it calls `POST /v1/search` with `X-API-Key`.
+ * Only used when `provider: 'keenable'` is requested explicitly. `lang` is not used.
+ */
+async function fetchKeenable(query: string, limit: number): Promise<ProviderResult> {
+  const apiKey = process.env.KEENABLE_API_KEY?.trim();
+  const endpoint = `${KEENABLE_API_BASE}/v1/search${apiKey ? '' : '/public'}`;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'DeepScrape',
+    ...(apiKey ? { 'X-API-Key': apiKey } : { 'X-Keenable-Title': 'DeepScrape' }),
+  };
+  try {
+    const response = await axios.post(endpoint, {
+      query,
+      max_results: Math.min(Math.max(limit, 1), 50),
+      snippet_max_length: 500,
+      // Card results live at short-lived URLs; plain web pages scrape reliably.
+      disable_cards: true,
+    }, { timeout: REQUEST_TIMEOUT_MS, maxRedirects: 0, headers });
+
+    const hits = (response.data as { results?: unknown }).results;
+    if (!Array.isArray(hits)) {
+      logger.warn('Keenable response had no results array');
+      return { results: [], reason: 'Keenable search failed. Retry later or choose another provider.' };
+    }
+    const results: SearchResult[] = [];
+    for (const hit of hits) {
+      const item = hit as { title?: unknown; url?: unknown; snippet?: unknown };
+      if (typeof item.url !== 'string' || !/^https?:\/\//i.test(item.url)) continue;
+      results.push({
+        title: typeof item.title === 'string' ? item.title.trim() : '',
+        url: item.url,
+        snippet: typeof item.snippet === 'string' ? item.snippet.trim() : '',
+        position: results.length + 1,
+      });
+    }
+    return { results };
+  } catch (error) {
+    const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+    logger.warn('Keenable search request failed', { query, status, error: (error as Error).message });
+    if (status === 429) {
+      return { results: [], reason: 'Keenable rate limit reached. Retry later, or set KEENABLE_API_KEY.' };
+    }
+    if (apiKey && (status === 401 || status === 403)) {
+      return { results: [], reason: 'Keenable rejected the request. Check KEENABLE_API_KEY.' };
+    }
+    return { results: [], reason: 'Keenable search failed. Retry later or choose another provider.' };
   }
 }
 
