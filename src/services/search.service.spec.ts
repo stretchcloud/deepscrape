@@ -1,3 +1,5 @@
+import axios from 'axios';
+import { searchRequestSchema } from '../api/schemas';
 import {
   parseDuckDuckGoHtml,
   searchWeb,
@@ -205,5 +207,89 @@ describe('runSearch diagnostics (why a search came back empty)', () => {
   it('gives provider-appropriate empty hints for searxng and serper', () => {
     expect(emptyResultHint('searxng')).toMatch(/SearXNG/);
     expect(emptyResultHint('serper')).toMatch(/Serper/);
+  });
+});
+
+describe('opt-in Keenable search', () => {
+  const savedKey = process.env.KEENABLE_API_KEY;
+  const savedSerper = process.env.SERPER_API_KEY;
+  const savedSearxng = process.env.SEARXNG_URL;
+  afterEach(() => {
+    jest.restoreAllMocks();
+    savedKey === undefined ? delete process.env.KEENABLE_API_KEY : (process.env.KEENABLE_API_KEY = savedKey);
+    savedSerper === undefined ? delete process.env.SERPER_API_KEY : (process.env.SERPER_API_KEY = savedSerper);
+    savedSearxng === undefined ? delete process.env.SEARXNG_URL : (process.env.SEARXNG_URL = savedSearxng);
+  });
+
+  it('is never auto-selected, even with KEENABLE_API_KEY set', async () => {
+    delete process.env.SERPER_API_KEY;
+    delete process.env.SEARXNG_URL;
+    process.env.KEENABLE_API_KEY = 'keen_test';
+    expect((await runSearch('')).provider).toBe('duckduckgo');
+  });
+
+  it('calls the keyless endpoint and maps results through the shared dedupe and limit', async () => {
+    delete process.env.KEENABLE_API_KEY;
+    const opts = searchRequestSchema.parse({ query: ' HTTP caching ', provider: 'keenable', limit: 2 });
+    const post = jest.spyOn(axios, 'post').mockResolvedValue({
+      data: {
+        query: 'HTTP caching',
+        mode: 'pro',
+        results: [
+          { url: 'file:///tmp/private', title: 'x' },
+          { url: 'https://example.org/a', title: ' A ', snippet: ' first ', description: '' },
+          { url: 'https://example.org/a', title: 'A again' },
+          { url: 'https://example.org/b', title: 'B' },
+          { url: 'https://example.org/c', title: 'C' },
+        ],
+      },
+    });
+
+    expect(await runSearch(opts.query, opts)).toEqual({
+      provider: 'keenable',
+      results: [
+        { url: 'https://example.org/a', title: 'A', snippet: 'first', position: 1 },
+        { url: 'https://example.org/b', title: 'B', snippet: '', position: 2 },
+      ],
+    });
+    expect(post).toHaveBeenCalledWith(
+      'https://api.keenable.ai/v1/search/public',
+      { query: 'HTTP caching', max_results: 2, snippet_max_length: 500, disable_cards: true },
+      expect.objectContaining({
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'DeepScrape', 'X-Keenable-Title': 'DeepScrape' },
+      }),
+    );
+  });
+
+  it('uses the keyed endpoint and X-API-Key when KEENABLE_API_KEY is set', async () => {
+    process.env.KEENABLE_API_KEY = ' keen_test ';
+    const post = jest.spyOn(axios, 'post').mockResolvedValue({ data: { results: [] } });
+    await runSearch('test', { provider: 'keenable' });
+    expect(post).toHaveBeenCalledWith(
+      'https://api.keenable.ai/v1/search',
+      expect.anything(),
+      expect.objectContaining({
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'DeepScrape', 'X-API-Key': 'keen_test' },
+      }),
+    );
+  });
+
+  it('distinguishes a valid empty response from a malformed one', async () => {
+    delete process.env.KEENABLE_API_KEY;
+    jest.spyOn(axios, 'post').mockResolvedValueOnce({ data: { query: 'test', results: [] } });
+    expect(await runSearch('test', { provider: 'keenable' })).toEqual({
+      provider: 'keenable', results: [], reason: 'No results from Keenable for this query.',
+    });
+    jest.spyOn(axios, 'post').mockResolvedValueOnce({ data: 'not json' });
+    const out = await runSearch('test', { provider: 'keenable' });
+    expect(out.reason).toMatch(/failed/);
+  });
+
+  it('explains rate limits and does not fall back to another provider', async () => {
+    delete process.env.KEENABLE_API_KEY;
+    const post = jest.spyOn(axios, 'post').mockRejectedValue({ isAxiosError: true, response: { status: 429 } });
+    const out = await runSearch('test', { provider: 'keenable' });
+    expect(out).toEqual({ provider: 'keenable', results: [], reason: expect.stringMatching(/rate limit/) });
+    expect(post).toHaveBeenCalledTimes(1);
   });
 });
